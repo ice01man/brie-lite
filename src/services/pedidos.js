@@ -2,12 +2,13 @@ import { db, obtenerConfig } from '../store/index.js';
 import { ahora, antesDelCorte, esFecha, fechaDeEntrega } from '../utils/fecha.js';
 import { ErrorHttp, badRequest, conflicto, noEncontrado, prohibido, texto, numero } from '../utils/errores.js';
 import { ROLES_COCINA, ROLES_REPARTO } from '../middleware/auth.js';
-import { costoDeReceta, cotizar, precioPara } from './precios.js';
+import { costoDeReceta, cotizar, precioPara, tiposDelPlato } from './precios.js';
 import { exigirZona } from './zonas.js';
 import { consumoDePedidos } from './produccion.js';
 import { reponerInsumo } from './stock.js';
 
 const DIAS_MENU = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes'];
+const MAX_POR_PLATO = 2000; // por plato en un pedido (las empresas piden por cantidad)
 
 // estado destino → { desde, roles que pueden hacerlo }
 const TRANSICIONES = {
@@ -40,6 +41,23 @@ export async function fechasDeEntrega() {
  * Nombre, precio y total se leen de la base: lo que mande el navegador se ignora.
  */
 /**
+ * ¿A nombre de quién es el pedido? Normalmente del usuario logueado. El ADMIN puede mandar `clienteId`
+ * para cargarlo a nombre de un cliente (por ejemplo, empresas con pedido mensual que no ingresan al sistema).
+ * El tipo de cliente (lista de precios), la zona y los datos de contacto salen de ese cliente.
+ */
+async function clienteDelPedido(actor, body) {
+  if (actor.rol === 'admin' && body?.clienteId) {
+    const c = await db.users.get(String(body.clienteId));
+    if (!c || c.activo === false) throw noEncontrado('El cliente elegido no existe o está desactivado.');
+    if (c.rol !== 'cliente') throw badRequest('El usuario elegido no es un cliente.');
+    return { user: c, aNombreDe: true };
+  }
+  const user = await db.users.get(actor.id);
+  if (!user) throw noEncontrado('Usuario no encontrado');
+  return { user, aNombreDe: false };
+}
+
+/**
  * Arma el carrito con datos de la BASE (nunca del navegador): precios, costo de receta y descuento.
  * Lo usan crearPedido y cotizar, así lo que ve el cliente es exactamente lo que se cobra.
  */
@@ -52,20 +70,19 @@ async function armarCarrito(actor, body) {
   const pedidos = new Map(); // productId -> qty (si repiten el plato, se suman)
   for (const it of body.items) {
     const id = texto(String(it?.productId ?? ''), 'El plato', { max: 40 });
-    const qty = numero(it?.qty, 'La cantidad', { min: 1, max: 50, entero: true });
+    const qty = numero(it?.qty, 'La cantidad', { min: 1, max: MAX_POR_PLATO, entero: true });
     pedidos.set(id, (pedidos.get(id) || 0) + qty);
   }
 
   const insumos = new Map((await db.insumos.list({})).map((i) => [String(i._id), i]));
-  const user = await db.users.get(actor.id);
-  if (!user) throw noEncontrado('Usuario no encontrado');
+  const { user } = await clienteDelPedido(actor, body);
   const tipo = user.tipoCliente || 'final'; // decide la lista de precios: final / empresa / descuento
   const items = [];
   for (const [id, qty] of pedidos) {
-    if (qty > 50) throw badRequest('Máximo 50 unidades por plato.');
+    if (qty > MAX_POR_PLATO) throw badRequest(`Máximo ${MAX_POR_PLATO} unidades por plato.`);
     const p = await db.products.get(id);
     if (!p || p.activo === false) throw badRequest('Un plato del carrito ya no está disponible. Actualizá el menú.');
-    if (p.soloEmpresas && tipo !== 'empresa' && user.rol !== 'admin') throw badRequest(`"${p.name}" es un plato del menú de empresas.`);
+    if (!tiposDelPlato(p).includes(tipo)) throw badRequest(`"${p.name}" no está disponible para este tipo de cliente.`);
     if (p.day !== dia) throw badRequest(`"${p.name}" no es del menú del ${dia}.`);
     items.push({ productId: String(p._id), name: p.name, price: precioPara(p, tipo), precioPublico: p.price, qty, costo: costoDeReceta(p.receta, insumos).costo });
   }
@@ -82,35 +99,71 @@ export async function cotizarPedido(actor, body) {
   return { ...cot, items: items.map(({ productId, name, price, precioPublico, qty }) => ({ productId, name, price, precioPublico, qty })) };
 }
 
-export async function crearPedido(actor, body) {
-  const { dia, items, cot, costoTotal, cfg } = await armarCarrito(actor, body);
+/** Valida los datos comunes del pedido (dirección, observaciones, medio de pago). */
+function datosComunes(body, user) {
+  const direccion = texto(body.direccion || user.direccion || '', 'La dirección de entrega', { max: 200 });
+  const observaciones = texto(body.observaciones ?? '', 'Las observaciones', { max: 300, requerido: false });
+  const medioPago = body.medioPago ?? 'efectivo';
+  if (!['efectivo', 'transferencia'].includes(medioPago)) throw badRequest('Medio de pago inválido.');
+  return { direccion, observaciones, medioPago };
+}
+
+/** Reglas de "solo el día" y hora de corte. El admin que carga a nombre de un cliente las saltea (carga semanas enteras). */
+function validarVentana(armado, actor, aNombreDe) {
+  if (aNombreDe && actor.rol === 'admin') return;
+  const { dia, cfg } = armado;
   const ref = ahora();
   if (cfg.soloPedidoDelDia) {
     if (dia !== ref.dia) throw badRequest(`Hoy es ${ref.dia}: solo se puede pedir el menú de hoy. Los otros días son solo para ver.`);
     if (ref.hora >= cfg.horaCorte) throw badRequest(`Pasó el horario de corte (${String(cfg.horaCorte).padStart(2, '0')}:00): ya no se reciben pedidos para hoy.`);
   }
+}
 
-  const user = await db.users.get(actor.id);
-  if (!user) throw noEncontrado('Usuario no encontrado');
-  const direccion = texto(body.direccion || user.direccion || '', 'La dirección de entrega', { max: 200 });
-  const observaciones = texto(body.observaciones ?? '', 'Las observaciones', { max: 300, requerido: false });
-  const medioPago = body.medioPago ?? 'efectivo';
-  if (!['efectivo', 'transferencia'].includes(medioPago)) throw badRequest('Medio de pago inválido.');
-
+async function guardarPedido(armado, user, aNombreDe, actor, comunes) {
+  const { dia, items, cot, costoTotal, cfg } = armado;
   const horaCorte = cfg.horaCorte;
-  const fechaEntrega = fechaDeEntrega(dia, horaCorte, ref);
-  const ahoraIso = new Date();
+  const fechaEntrega = fechaDeEntrega(dia, horaCorte, ahora());
   const pedido = await db.orders.create({
     numero: await db.siguienteNumero('pedido'),
     userId: String(user._id),
     cliente: { nombre: user.nombre, email: user.email, telefono: user.telefono || '' },
     zona: user.zona || '', items, tipoCliente: cot.tipoCliente, subtotal: cot.subtotal, descuentoPct: cot.descuentoPct, descuentoMotivo: cot.descuentoMotivo,
     descuentoMonto: cot.descuentoMonto, costoTotal, totalAmount: cot.total, estado: 'confirmado',
-    diaMenu: dia, fechaEntrega, direccion, observaciones, medioPago,
+    diaMenu: dia, fechaEntrega, direccion: comunes.direccion, observaciones: comunes.observaciones, medioPago: comunes.medioPago,
     pagado: false, stockDescontado: false, tomadoPor: null, repartidor: null, motivoCancelacion: '',
-    historial: [{ estado: 'confirmado', fecha: ahoraIso, por: user.nombre || user.email }],
+    cargadoPor: aNombreDe ? (actor.nombre || actor.email) : '',
+    historial: [{ estado: 'confirmado', fecha: new Date(), por: aNombreDe ? `${actor.nombre || 'Admin'} (a nombre del cliente)` : (user.nombre || user.email) }],
   });
   return decorar(pedido, horaCorte);
+}
+
+export async function crearPedido(actor, body) {
+  const armado = await armarCarrito(actor, body);
+  const { user, aNombreDe } = await clienteDelPedido(actor, body);
+  validarVentana(armado, actor, aNombreDe);
+  return guardarPedido(armado, user, aNombreDe, actor, datosComunes(body, user));
+}
+
+/**
+ * Carga varios días de una vez (menú de la semana de una empresa): body = { dias: [{ dia, items }], clienteId?, direccion, ... }.
+ * Se valida TODO primero; si un día falla no se crea ninguno. Genera un pedido por día (cada uno se entrega y se cocina su día).
+ */
+export async function crearPedidosSemana(actor, body) {
+  const dias = body?.dias;
+  if (!Array.isArray(dias) || dias.length === 0) throw badRequest('No hay días con platos para cargar.');
+  if (dias.length > DIAS_MENU.length) throw badRequest('Demasiados días en un pedido semanal.');
+  if (new Set(dias.map((d) => d?.dia)).size !== dias.length) throw badRequest('Un día está repetido en el pedido semanal.');
+  const { user, aNombreDe } = await clienteDelPedido(actor, body);
+  const comunes = datosComunes(body, user);
+  const armados = [];
+  for (const d of dias) {
+    const armado = await armarCarrito(actor, { ...body, dia: d?.dia, items: d?.items });
+    validarVentana(armado, actor, aNombreDe);
+    armados.push(armado);
+  }
+  const creados = [];
+  for (const a of armados) creados.push(await guardarPedido(a, user, aNombreDe, actor, comunes));
+  return creados;
 }
 
 export async function misPedidos(userId) {

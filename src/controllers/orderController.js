@@ -22,6 +22,8 @@ const fechaDeQuery = (q) => (esFecha(q) ? q : undefined);
 
 // ---------- CLIENTE ----------
 export const createOrder = async (req, res) => enviar(req, res, await pedidos.crearPedido(req.usuario, req.body ?? {}), 201);
+export const createOrderSemana = async (req, res) => enviar(req, res, await pedidos.crearPedidosSemana(req.usuario, req.body ?? {}), 201);
+
 export const cotizarOrder = async (req, res) => res.json(await pedidos.cotizarPedido(req.usuario, req.body ?? {}));
 export const getMisPedidos = async (req, res) => enviar(req, res, await pedidos.misPedidos(req.usuario.id));
 export const getPedido = async (req, res) => enviar(req, res, await pedidos.obtenerPedido(req.params.id, req.usuario));

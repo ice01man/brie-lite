@@ -5,7 +5,6 @@ import { validarZonas, validarBajaDeZonas } from '../services/zonas.js';
 
 const TEMAS = ['violeta', 'trueno', 'bosque'];
 
-// GET /api/config → público: el front lo lee al cargar (tema y hora de corte)
 export const getConfig = async (_req, res) => {
   const cfg = await obtenerConfig();
   // El margen objetivo es un dato interno: no se publica.

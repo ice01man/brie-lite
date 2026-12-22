@@ -5,7 +5,7 @@ const RUTAS = [
   ['GET', /^\/auth\/me$/], ['PATCH', /^\/auth\/me$/],
   ['GET', /^\/products(\/by-day|\/by-category)?$/],
   ['GET', /^\/config(\/entregas)?$/],
-  ['POST', /^\/orders$/], ['POST', /^\/orders\/cotizar$/],
+  ['POST', /^\/orders(\/semana)?$/], ['POST', /^\/orders\/cotizar$/],
   ['GET', /^\/orders\/(mis-pedidos|fechas|cocina|reparto)$/],
   ['PATCH', /^\/orders\/[^/]+\/(estado|pago)$/], ['POST', /^\/orders\/[^/]+\/cancelar$/],
   ['GET', /^\/insumos(\/alertas)?$/], ['POST', /^\/insumos\/[^/]+\/movimiento$/],

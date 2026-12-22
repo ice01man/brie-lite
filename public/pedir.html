@@ -18,6 +18,8 @@
   @media (min-width: 1024px) { .barra-flotante { display:none; } }
   .linea { display:flex; justify-content:space-between; align-items:center; gap:.5rem; }
   .linea-nombre { flex:1; }
+  .qty-input { width:4.2rem; padding:.3rem .25rem; text-align:center; font-weight:800; -moz-appearance:textfield; }
+  .semana-resumen { margin-top:.75rem; padding:.6rem .75rem; border-radius:.75rem; background:var(--brie-lavender-light); font-size:.85rem; }
 </style>
 <link rel="manifest" href="/manifest.webmanifest" />
 <meta name="theme-color" content="#7a68b5" />
@@ -55,6 +57,9 @@
   let entregas = {};          // { lunes: '2026-11-09', ... } lo calcula el servidor
   let horaCorte = 10;
   let medioPago = "efectivo";
+  let clientes = [];          // solo admin: clientes para cargar el pedido a su nombre
+  const MAX_UNIDADES = 2000;   // por plato (lo valida también el servidor)
+  let clienteSel = "";        // id del cliente elegido (admin)
   let pedibles = DIAS;        // días que se pueden pedir ahora (lo decide el servidor)
   let soloHoy = false;
   let diaHoySrv = "";
@@ -69,13 +74,19 @@
     usuario = requireRol("cliente", "admin");
     if (!usuario) return;
     try { carrito = JSON.parse(localStorage.getItem("sb_cart") || "{}") || {}; } catch { carrito = {}; }
+    if (usuario.role === "admin") {
+      try { clientes = (await apiGet("/users")).filter((u) => u.role === "cliente" && u.activo !== false); } catch { clientes = []; }
+    }
     try {
       const f = await apiGet("/orders/fechas");
       entregas = f.entregas; horaCorte = f.horaCorte; pedibles = f.pedibles; soloHoy = f.soloPedidoDelDia; diaHoySrv = f.diaHoy;
+      if (usuario.role === "admin") { pedibles = DIAS; soloHoy = false; } // el admin carga a nombre del cliente, semana completa
       if (soloHoy && puedePedir(f.diaHoy)) diaActual = f.diaHoy; // arranca en el día que sí se puede pedir
     } catch { /* sin fechas: se muestra igual el menú */ }
     const hh = `${String(horaCorte).padStart(2, "0")}:00`;
-    document.getElementById("aviso-corte").textContent = soloHoy
+    document.getElementById("aviso-corte").textContent = usuario.role === "admin"
+      ? "Elegí el cliente y cargá las cantidades de cada día: podés confirmar toda la semana junta."
+      : soloHoy
       ? (pedibles.length
           ? `Hoy se puede pedir el menú de hoy hasta las ${hh}. Los demás días son solo para ver.`
           : `Hoy no se reciben pedidos (fuera del horario o día no laborable). Podés mirar el menú de cada día.`)
@@ -101,7 +112,7 @@
   function filtrarCategoria(cat) { categoriaActual = cat; render(); }
 
   function setCantidad(id, valor) {
-    const v = Math.min(50, Math.max(0, valor));
+    const v = Math.min(MAX_UNIDADES, Math.max(0, Math.floor(Number(valor) || 0)));
     if (v === 0) delete cartDia()[id]; else cartDia()[id] = v;
     guardarCarrito();
     // refresca chips (contador por día) sin volver a pedir el menú
@@ -125,7 +136,7 @@
     return `<span class="fc-price">${fmtPrecio(p.price)}</span>
             <div class="qty-stepper">
               <button class="btn-outline qty-btn" onclick="setCantidad('${p._id}', ${cantidad - 1})">−</button>
-              <span style="width:1.5rem; text-align:center; font-weight:800;">${cantidad}</span>
+              <input type="number" class="input qty-input" min="0" max="${MAX_UNIDADES}" value="${cantidad}" onchange="setCantidad('${p._id}', this.value)" aria-label="Cantidad" />
               <button class="btn-primary qty-btn" onclick="setCantidad('${p._id}', ${cantidad + 1})">+</button>
             </div>`;
   }
@@ -148,7 +159,10 @@
     const items = puedePedir(diaActual) ? Object.entries(cartDia()).filter(([, c]) => c > 0) : [];
     const total = items.reduce((acc, [id, c]) => acc + (productos.find((p) => p._id === id)?.price ?? 0) * c, 0);
     const totalItems = items.reduce((a, [, c]) => a + c, 0);
-    const visibles = categoriaActual === "Todos" ? productos : productos.filter((p) => p.category === categoriaActual);
+    // Admin con cliente elegido: solo los platos que ese tipo de cliente puede ver (los tildó el admin en cada plato).
+    const tipoSel = usuario.role === "admin" && clienteSel ? (clientes.find((c) => c._id === clienteSel)?.tipoCliente || "final") : null;
+    const delTipo = (p) => !tipoSel || (Array.isArray(p.visiblePara) && p.visiblePara.length ? p.visiblePara : p.soloEmpresas ? ["empresa"] : ["final", "empresa", "descuento"]).includes(tipoSel);
+    const visibles = productos.filter((p) => delTipo(p) && (categoriaActual === "Todos" || p.category === categoriaActual));
     const entrega = entregas[diaActual];
 
     cont.innerHTML = `
@@ -173,7 +187,7 @@
                   <span class="linea-nombre">${esc(p.name)}</span>
                   <span class="qty-stepper">
                     <button type="button" class="btn-outline qty-btn" onclick="setCantidad('${id}', ${c - 1})">−</button>
-                    <b style="min-width:1.2rem; text-align:center;">${c}</b>
+                    <input type="number" class="input qty-input" min="0" max="${MAX_UNIDADES}" value="${c}" onchange="setCantidad('${id}', this.value)" aria-label="Cantidad" />
                     <button type="button" class="btn-primary qty-btn" onclick="setCantidad('${id}', ${c + 1})">+</button>
                   </span>
                   <span data-linea="${id}" style="font-weight:800; min-width:4.5rem; text-align:right;">${fmtPrecio(p.price * c)}</span>
@@ -181,14 +195,21 @@
               }).join("")}
         </div>
 
+        <div id="semana-detalle"></div>
         <div id="cot-detalle" style="margin-top:.5rem;">
           <div class="linea" style="font-size:1.125rem; font-weight:800; color:var(--brie-violet-deep);">
             <span>Total</span><span>${fmtPrecio(total)}</span>
           </div>
         </div>
 
-        <label class="label" style="margin-top:1rem;">Dirección de entrega *</label>
-        <input class="input" id="dir" required maxlength="200" placeholder="Calle, número, localidad" value="${esc(dirPrev ?? usuario.direccion ?? "")}" />
+        ${usuario.role === "admin" ? `
+        <label class="label" style="margin-top:1rem;">Pedido a nombre de *</label>
+        <select class="input" id="cliente" required onchange="elegirCliente(this.value)">
+          <option value="">— Elegí el cliente —</option>
+          ${clientes.map((c) => `<option value="${c._id}" ${c._id === clienteSel ? "selected" : ""}>${esc(c.nombre)}${c.empresa ? ` · ${esc(c.empresa)}` : ""}${c.tipoCliente && c.tipoCliente !== "final" ? ` (${esc(c.tipoCliente)})` : ""}</option>`).join("")}
+        </select>` : ""}
+        <label class="label" style="margin-top:${usuario.role === "admin" ? ".6rem" : "1rem"};">Dirección de entrega *</label>
+        <input class="input" id="dir" required maxlength="200" placeholder="Calle, número, localidad" value="${esc(dirPrev ?? (usuario.role === "admin" ? (clientes.find((c) => c._id === clienteSel)?.direccion ?? "") : usuario.direccion) ?? "")}" />
         <label class="label" style="margin-top:.6rem;">Observaciones (opcional)</label>
         <input class="input" id="obs" maxlength="300" placeholder="Timbre, sin cebolla, horario..." value="${esc(obsPrev ?? "")}" />
         <label class="label" style="margin-top:.6rem;">Medio de pago</label>
@@ -197,10 +218,10 @@
         </select>
 
         <div id="pedido-error"></div>
-        <button class="btn-orange" style="width:100%; margin-top:1rem; padding:0.75rem;" ${items.length === 0 ? "disabled" : ""} id="btn-confirmar">
-          Confirmar pedido · ${fmtPrecio(total)}
+        <button class="btn-orange" style="width:100%; margin-top:1rem; padding:0.75rem;" ${diasCargados().length === 0 ? "disabled" : ""} id="btn-confirmar">
+          ${diasCargados().length > 1 ? `Confirmar semana (${diasCargados().length} días)` : `Confirmar pedido · ${fmtPrecio(total)}`}
         </button>
-        <p style="font-size:.75rem; opacity:.65; margin:.5rem 0 0;">El precio final (con descuentos) lo calcula el servidor.</p>
+        <p style="font-size:.75rem; opacity:.65; margin:.5rem 0 0;">El precio final lo calcula el servidor.</p>
       </form>`}
     `;
 
@@ -212,6 +233,7 @@
       barra.style.display = "none";
     }
     if (items.length > 0 && puedePedir(diaActual)) actualizarCotizacion();
+    else if (diasCargados().length > 1) actualizarSemana(++cotSeq, null);
   }
 
   // Pide al servidor el precio real (según el tipo de cliente: final, empresa o con descuento) y lo pinta.
@@ -222,14 +244,11 @@
     const items = Object.entries(cartDia()).filter(([, c]) => c > 0).map(([productId, qty]) => ({ productId, qty }));
     if (!items.length) return;
     let cot;
-    try { cot = await apiPost("/orders/cotizar", { dia: diaActual, items }); } catch { return; } // si falla, queda el total provisorio
+    try { cot = await apiPost("/orders/cotizar", { dia: diaActual, items, ...(clienteSel ? { clienteId: clienteSel } : {}) }); } catch { return; } // si falla, queda el total provisorio
     if (mi !== cotSeq) return; // llegó una cotización más vieja que otra ya pedida
     const det = document.getElementById("cot-detalle");
     if (!det) return;
     det.innerHTML = `
-      ${cot.descuentoPct > 0 ? `
-        <div class="linea sutil linea-desc sutil"><span>Subtotal a precio público</span><span>${fmtPrecio(cot.subtotal)}</span></div>
-        <div class="linea linea-desc"><span>🏷 ${esc(cot.descuentoMotivo)} (ahorrás ${String(cot.descuentoPct).replace(".", ",")} %)</span><span>− ${fmtPrecio(cot.descuentoMonto)}</span></div>` : ""}
       <div class="linea" style="font-size:1.125rem; font-weight:800; color:var(--brie-violet-deep);">
         <span>Total</span><span>${fmtPrecio(cot.total)}</span>
       </div>`;
@@ -239,9 +258,53 @@
       if (el) el.textContent = fmtPrecio(it.price * it.qty);
     }
     const btn = document.getElementById("btn-confirmar");
-    if (btn && !btn.disabled) btn.textContent = `Confirmar pedido · ${fmtPrecio(cot.total)}`;
+    if (btn && !btn.disabled) btn.textContent = textoBoton(cot.total);
+    actualizarSemana(mi, cot.total);
     const t = document.getElementById("barra-mobile-texto");
     if (t) t.textContent = `🛒 ${cot.porciones} ${cot.porciones === 1 ? "plato" : "platos"} · ${fmtPrecio(cot.total)}`;
+  }
+
+  // Admin: al elegir cliente se rellena su dirección y se recalcula el precio con SU lista (final / empresa / descuento).
+  function elegirCliente(id) {
+    clienteSel = id;
+    const c = clientes.find((x) => x._id === id);
+    const dir = document.getElementById("dir");
+    if (dir && c) dir.value = c.direccion || "";
+    const tipo = c?.tipoCliente || "final";
+    for (const pid of Object.keys(cartDia())) {
+      const p = productos.find((x) => x._id === pid);
+      const t = p && Array.isArray(p.visiblePara) && p.visiblePara.length ? p.visiblePara : p?.soloEmpresas ? ["empresa"] : ["final", "empresa", "descuento"];
+      if (p && !t.includes(tipo)) delete cartDia()[pid];
+    }
+    guardarCarrito();
+    render();
+  }
+
+  // Días (pedibles) que tienen platos cargados en el carrito: si hay más de uno, se confirma la semana junta.
+  const diasCargados = () => DIAS.filter((d) => puedePedir(d) && Object.values(carrito[d] ?? {}).some((c) => c > 0));
+  const itemsDe = (d) => Object.entries(carrito[d] ?? {}).filter(([, c]) => c > 0).map(([productId, qty]) => ({ productId, qty }));
+  const textoBoton = (totalDia) => diasCargados().length > 1 ? `Confirmar semana (${diasCargados().length} días)` : `Confirmar pedido · ${fmtPrecio(totalDia)}`;
+
+  // Resumen de la semana: cantidad de platos por día y total (cada día se cotiza en el servidor).
+  async function actualizarSemana(seq, totalDiaActual) {
+    const cont = document.getElementById("semana-detalle");
+    if (!cont) return;
+    const dias = diasCargados();
+    if (dias.length < 2) { cont.innerHTML = ""; return; }
+    let total = 0;
+    const filas = [];
+    for (const d of dias) {
+      let t = 0;
+      if (d === diaActual && totalDiaActual != null) t = totalDiaActual;
+      else { try { t = (await apiPost("/orders/cotizar", { dia: d, items: itemsDe(d), ...(clienteSel ? { clienteId: clienteSel } : {}) })).total; } catch { t = 0; } }
+      if (seq !== cotSeq) return;
+      total += t;
+      const n = Object.values(carrito[d]).reduce((a, c) => a + c, 0);
+      filas.push(`<div class="linea"><span>${DIA_LABEL[d]} · ${n} ${n === 1 ? "plato" : "platos"}</span><span>${fmtPrecio(t)}</span></div>`);
+    }
+    cont.innerHTML = `<div class="semana-resumen"><b>Pedido de la semana</b>${filas.join("")}<div class="linea" style="font-weight:800; margin-top:.3rem;"><span>Total semana</span><span>${fmtPrecio(total)}</span></div></div>`;
+    const btn = document.getElementById("btn-confirmar");
+    if (btn && !btn.disabled) btn.textContent = `Confirmar semana · ${fmtPrecio(total)}`;
   }
 
   async function confirmarPedido(e) {
@@ -251,15 +314,36 @@
     errorEl.innerHTML = "";
     // Solo se manda QUÉ y CUÁNTO: el servidor pone nombres, precios y total.
     const items = Object.entries(cartDia()).filter(([, c]) => c > 0).map(([productId, qty]) => ({ productId, qty }));
-    if (items.length === 0) return false;
+    if (diasCargados().length === 0) return false;
+    if (usuario.role === "admin" && !clienteSel) {
+      errorEl.innerHTML = `<p class="msg-error" style="margin-top:0.75rem;">Elegí el cliente a cuyo nombre se carga el pedido.</p>`;
+      return false;
+    }
     const direccion = document.getElementById("dir").value.trim();
     const observaciones = document.getElementById("obs").value.trim();
 
     btn.disabled = true; btn.textContent = "Confirmando...";
     try {
-      await apiPost("/orders", { dia: diaActual, items, direccion, observaciones, medioPago });
-      delete carrito[diaActual];
+      const dias = diasCargados();
+      const extra = usuario.role === "admin" ? { clienteId: clienteSel } : {};
+      let creados;
+      if (dias.length > 1) {
+        creados = await apiPost("/orders/semana", { dias: dias.map((d) => ({ dia: d, items: itemsDe(d) })), direccion, observaciones, medioPago, ...extra });
+        for (const d of dias) delete carrito[d];
+      } else {
+        creados = [await apiPost("/orders", { dia: diaActual, items, direccion, observaciones, medioPago, ...extra })];
+        delete carrito[diaActual];
+      }
+      const creado = creados[0];
       guardarCarrito();
+      if (usuario.role === "admin") {
+        // El pedido queda a nombre del cliente: no se toca la dirección del admin ni se va a "Mis pedidos".
+        const quien = clientes.find((c) => c._id === clienteSel)?.nombre ?? "el cliente";
+        await cargarDia();
+        const caja = document.getElementById("pedido-error");
+        if (caja) caja.innerHTML = `<p style="margin-top:.75rem; color:#157347; font-weight:700;">✅ Pedido${creados.length > 1 ? `s ${creados.map((p) => "N° " + p.numero).join(", ")} cargados` : (creado?.numero ? ` N° ${creado.numero} cargado` : " cargado")} a nombre de ${esc(quien)}.</p>`;
+        return false;
+      }
       // guarda la dirección como predeterminada para la próxima vez
       try { await apiPatch("/auth/me", { direccion }); } catch { /* no es crítico */ }
       location.href = "mis-pedidos.html?nuevo=1";
